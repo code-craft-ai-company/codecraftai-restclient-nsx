@@ -175,8 +175,9 @@ class LoadBalancersGroup(BaseGroup):
 
             :returns: An :class:`NsxRealizationHandle`.
         """
-        leaf = "/policy/api/v1/infra/lb-virtual-servers/{}".format(
-            virtual_server_id
+        leaf = self.format_leaf(
+            "/policy/api/v1/infra/lb-virtual-servers/{virtual_server_id}",
+            path_params={"virtual_server_id": virtual_server_id},
         )
         url = self.client.build_url(leaf=leaf)
         self.patch_json(
@@ -235,7 +236,10 @@ class LoadBalancersGroup(BaseGroup):
 
             :returns: An :class:`NsxRealizationHandle`.
         """
-        leaf = "/policy/api/v1/infra/lb-pools/{}".format(pool_id)
+        leaf = self.format_leaf(
+            "/policy/api/v1/infra/lb-pools/{pool_id}",
+            path_params={"pool_id": pool_id},
+        )
         url = self.client.build_url(leaf=leaf)
         self.patch_json(
             url=url,

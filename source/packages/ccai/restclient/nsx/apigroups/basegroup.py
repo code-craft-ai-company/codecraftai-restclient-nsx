@@ -22,6 +22,8 @@ from ccai.errors.exceptions import SemanticError
 from ccai.errors.raising import raise_for_http_status
 from ccai.restclient.base.restapigroup import RestApiGroup
 
+from ccai.restclient.nsx.nsxsession import send_session_request
+
 
 if TYPE_CHECKING:
     from ccai.restclient.nsx.aspectsnsx import AspectsNsx
@@ -98,15 +100,28 @@ class BaseGroup(RestApiGroup):
             additional path parts.
 
             :param parts: Optional list of additional path segments
-                appended after BASE_LEAF.
+                appended after BASE_LEAF.  Each part is one segment and
+                is percent-encoded, so an identifier containing ``/``,
+                ``?``, ``#`` or ``%`` cannot leave its segment.
 
             :returns: The absolute URL composed against the client.
+
+            :raises: SemanticError, ValueError (a part that is ``.`` or
+                ``..``)
         """
         client = self.client
         if parts is None or len(parts) == 0:
             leaf = self.BASE_LEAF
         else:
-            leaf = self.build_leaf(parts=parts)
+            encoded_parts = []
+            for part in parts:
+                # Non-string and empty parts are rejected by build_leaf.
+                if isinstance(part, str) and len(part) > 0:
+                    part = self.format_leaf(
+                        "{part}", path_params={"part": part}
+                    )
+                encoded_parts.append(part)
+            leaf = self.build_leaf(parts=encoded_parts)
             if not leaf.startswith("/"):
                 leaf = "/" + leaf
 
@@ -136,14 +151,17 @@ class BaseGroup(RestApiGroup):
 
             :returns: The parsed JSON body.
         """
-        client = self.client
-        session = client.ensure_session(aspects=aspects)
-        resp = session.get(
-            url,
+        exp_status = (HTTPStatus.OK,)
+        resp = send_session_request(
+            client=self.client,
+            method="GET",
+            url=url,
+            exp_status=exp_status,
+            aspects=aspects,
             params=params,
             timeout=aspects.completion_timeout,
         )
-        if resp.status_code != HTTPStatus.OK:
+        if resp.status_code not in exp_status:
             raise_for_http_status(
                 resp.status_code, resp.content, url, context=context
             )
@@ -170,14 +188,17 @@ class BaseGroup(RestApiGroup):
             :returns: The parsed JSON body, or ``None`` when the manager
                 returns an empty body.
         """
-        client = self.client
-        session = client.ensure_session(aspects=aspects)
-        resp = session.patch(
-            url,
+        exp_status = (HTTPStatus.OK, HTTPStatus.CREATED)
+        resp = send_session_request(
+            client=self.client,
+            method="PATCH",
+            url=url,
+            exp_status=exp_status,
+            aspects=aspects,
             json=body,
             timeout=aspects.completion_timeout,
         )
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.CREATED):
+        if resp.status_code not in exp_status:
             raise_for_http_status(
                 resp.status_code, resp.content, url, context=context
             )
@@ -203,10 +224,16 @@ class BaseGroup(RestApiGroup):
 
             :returns: ``None``
         """
-        client = self.client
-        session = client.ensure_session(aspects=aspects)
-        resp = session.delete(url, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
+        exp_status = (HTTPStatus.OK, HTTPStatus.NO_CONTENT)
+        resp = send_session_request(
+            client=self.client,
+            method="DELETE",
+            url=url,
+            exp_status=exp_status,
+            aspects=aspects,
+            timeout=aspects.completion_timeout,
+        )
+        if resp.status_code not in exp_status:
             raise_for_http_status(
                 resp.status_code, resp.content, url, context=context
             )

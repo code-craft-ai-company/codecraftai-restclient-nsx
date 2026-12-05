@@ -15,12 +15,15 @@ __credits__ = []
 
 import logging
 
-from typing import Optional
+from typing import Callable, Optional, Tuple, Type
 
 from ccai.restclient.base.aspectsrest import (
     AspectsRest,
     ActionPattern,
     LoggingPattern,
+    DEFAULT_ALLOWED_CONNECTION_EXCEPTIONS,
+    DEFAULT_CONNECTION_EXCEPTION_FILTER,
+    DEFAULT_REAUTHENTICATE,
 )
 
 
@@ -47,6 +50,13 @@ class AspectsNsx(AspectsRest):
         retry_logging_interval: int = 5,
         must_connect: bool = False,
         logger: Optional[logging.Logger] = None,
+        allowed_connection_exceptions: Tuple[Type[BaseException], ...] = (
+            DEFAULT_ALLOWED_CONNECTION_EXCEPTIONS
+        ),
+        connection_exception_filter: Optional[
+            Callable[[BaseException], bool]
+        ] = DEFAULT_CONNECTION_EXCEPTION_FILTER,
+        reauthenticate: bool = DEFAULT_REAUTHENTICATE,
     ) -> None:
         """
             Initialise an NSX-flavoured aspects bundle.
@@ -68,6 +78,16 @@ class AspectsNsx(AspectsRest):
                 attempts log.
             :param must_connect: Whether a connection failure is fatal.
             :param logger: Optional logger override.
+            :param allowed_connection_exceptions: Exception types that
+                count as connection failures; a realization poll that
+                fails with one is repeated at the next interval.
+            :param connection_exception_filter: Predicate classifying
+                other exceptions as connection failures (default:
+                connect-phase failures only).  ``None`` accepts nothing
+                beyond ``allowed_connection_exceptions``.
+            :param reauthenticate: Whether a call answered with 401/403
+                discards the session, mints a new token and re-sends the
+                call once.  ``False`` lets the failure propagate.
 
             :returns: ``None``
         """
@@ -82,6 +102,9 @@ class AspectsNsx(AspectsRest):
             retry_logging_interval=retry_logging_interval,
             must_connect=must_connect,
             logger=logger,
+            allowed_connection_exceptions=allowed_connection_exceptions,
+            connection_exception_filter=connection_exception_filter,
+            reauthenticate=reauthenticate,
         )
         return
 

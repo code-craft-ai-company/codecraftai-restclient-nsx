@@ -15,11 +15,18 @@ __credits__ = []
 import os
 
 from http import HTTPStatus
+from typing import Any, Optional, Sequence, TYPE_CHECKING
 
 from requests import Session, Response
 
 from ccai.credentials.basiccredential import BasicCredential
 from ccai.errors.exceptions import HttpForbiddenError
+
+from ccai.restclient.nsx.aspectsnsx import AspectsNsx, DEFAULT_NSX_ASPECTS
+
+
+if TYPE_CHECKING:
+    from ccai.restclient.nsx.nsxclient import NsxClient
 
 
 # NSX-T Manager session-create endpoint.  It is intentionally NOT under
@@ -39,6 +46,7 @@ def mint_session_token(
     base_url: str,
     credential: BasicCredential,
     verify_certificate: bool,
+    aspects: Optional[AspectsNsx] = None,
 ) -> str:
     """
         POST credentials to the NSX-T Manager session-create endpoint
@@ -55,12 +63,19 @@ def mint_session_token(
             ``https://nsx.example.com``).
         :param credential: Username / password credential.
         :param verify_certificate: TLS verification flag.
+        :param aspects: Behaviour controls; ``connection_timeout`` and
+            ``inactivity_timeout`` bound the POST.  Defaults to
+            ``DEFAULT_NSX_ASPECTS``.
 
         :returns: The minted XSRF token string.
 
         :raises: HttpForbiddenError
     """
+    if aspects is None:
+        aspects = DEFAULT_NSX_ASPECTS
+
     auth_url = "{}{}".format(base_url.rstrip("/"), AUTH_LEAF)
+    auth_timeouts = (aspects.connection_timeout, aspects.inactivity_timeout)
 
     form_body = {
         "j_username": credential.username,
@@ -71,6 +86,7 @@ def mint_session_token(
         auth_url,
         data=form_body,
         verify=verify_certificate,
+        timeout=auth_timeouts,
     )
 
     status_code = resp.status_code
@@ -111,3 +127,58 @@ def apply_session_token(*, session: Session, token: str) -> None:
     """
     session.headers[XSRF_HEADER] = token
     return None
+
+
+def send_session_request(
+    *,
+    client: "NsxClient",
+    method: str,
+    url: str,
+    exp_status: Sequence[int],
+    aspects: AspectsNsx,
+    **request_kwargs: Any,
+) -> Response:
+    """
+        Send one request on the client's session.  When the manager
+        answers with one of the client's ``AUTHENTICATION_FAILURE_STATUSES``
+        (an expired or revoked session) and ``aspects.reauthenticate``
+        allows it, the session is discarded, a new token is minted and
+        the request is sent once more.  The status of the final response
+        is not checked here; the caller checks it against ``exp_status``.
+
+        :param client: The owning :class:`NsxClient`.
+        :param method: HTTP method name (``GET``, ``PATCH``, ``DELETE``).
+        :param url: Fully-qualified request URL.
+        :param exp_status: Status codes the caller expects; an expected
+            status never triggers re-authentication.
+        :param aspects: Behaviour controls; ``reauthenticate`` decides
+            whether an authentication failure is answered by minting a
+            new session.
+        :param request_kwargs: Keyword arguments passed to the session
+            verb (``params``, ``json``, ``timeout``).
+
+        :returns: The final :class:`requests.Response`.
+    """
+    sender_name = method.lower()
+
+    auth_retry = False
+    while True:
+        session = client.ensure_session(aspects=aspects)
+        sender = getattr(session, sender_name)
+        resp: Response = sender(url, **request_kwargs)
+
+        status_code = resp.status_code
+        if (
+            not auth_retry
+            and aspects.reauthenticate
+            and status_code in client.AUTHENTICATION_FAILURE_STATUSES
+            and status_code not in exp_status
+        ):
+            auth_retry = True
+            client.discard_session()
+            continue
+
+        break
+
+    rtnval = resp
+    return rtnval
