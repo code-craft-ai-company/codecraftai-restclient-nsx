@@ -30,6 +30,7 @@ from ccai.interfaces.itaskhandle import (
 )
 
 from ccai.restclient.nsx.model.realization import RealizationStateInfo
+from ccai.restclient.nsx.nsxsession import send_session_request
 
 
 if TYPE_CHECKING:
@@ -110,23 +111,69 @@ class NsxRealizationTimeoutError(TimeoutError):
         return
 
 
+# ``publish_status`` of ConsolidatedRealizedStatus (the response of
+# ``GET /policy/api/v1/infra/realized-state/status``).
+_PUBLISH_STATUS_MAP = {
+    "REALIZED": RealizationState.REALIZED,
+    "ERROR": RealizationState.ERROR,
+    "UNREALIZED": RealizationState.UNREALIZED,
+    "UNAVAILABLE": RealizationState.IN_PROGRESS,
+}
+
+# ``consolidated_status.consolidated_status`` (ConfigState) values that
+# decide the outcome; every other value is non-terminal.
+_CONFIG_STATE_MAP = {
+    "SUCCESS": RealizationState.REALIZED,
+    "ERROR": RealizationState.ERROR,
+    "FAILED": RealizationState.ERROR,
+    "ORPHANED": RealizationState.ORPHANED,
+    "UNINITIALIZED": RealizationState.UNREALIZED,
+}
+
+
 def _parse_realization_info(*, payload: dict) -> RealizationStateInfo:
     """
         Parse a raw NSX-T realization-state payload into a typed DTO.
 
-        The policy API may report the consolidated state under either
-        ``state`` or ``publish_status`` depending on the endpoint; both
-        are normalised here.
+        The documented ConsolidatedRealizedStatus carries the outcome in
+        ``publish_status`` (``REALIZED``, ``ERROR``, ``UNREALIZED``,
+        ``UNAVAILABLE``) and in the object
+        ``consolidated_status: {consolidated_status: <ConfigState>}``.
+        ``publish_status`` is read first; a top-level ``state`` is still
+        honoured next for older callers and scripted fetchers; then the
+        ConfigState.  A value
+        that matches none of these is kept as-is, and
+        :meth:`NsxRealizationHandle.status` treats it as non-terminal.
 
         :param payload: The raw status payload as a dictionary.
 
-        :returns: A parsed :class:`RealizationStateInfo`.
+        :returns: A parsed :class:`RealizationStateInfo` whose ``state``
+            is a :class:`RealizationState` value when one could be
+            derived.
     """
-    raw_state = payload.get("state")
+    raw_state = None
+
+    publish_status = payload.get("publish_status")
+    if publish_status in _PUBLISH_STATUS_MAP:
+        raw_state = _PUBLISH_STATUS_MAP[publish_status].value
+
     if raw_state is None:
-        raw_state = payload.get("consolidated_status")
+        raw_state = payload.get("state")
+
     if raw_state is None:
-        raw_state = "IN_PROGRESS"
+        consolidated = payload.get("consolidated_status")
+        if isinstance(consolidated, dict):
+            consolidated = consolidated.get("consolidated_status")
+        if consolidated in _CONFIG_STATE_MAP:
+            raw_state = _CONFIG_STATE_MAP[consolidated].value
+        else:
+            raw_state = consolidated
+
+    if raw_state is None:
+        raw_state = publish_status
+
+    if raw_state is None:
+        raw_state = RealizationState.IN_PROGRESS.value
 
     rtnval = RealizationStateInfo(
         state=raw_state,
@@ -253,9 +300,18 @@ class NsxRealizationHandle:
             check runs before each status GET so a long-running GET
             cannot blow past the aspect timeout.
 
+            A poll that fails with a connection failure the caller's
+            aspects accept (see
+            :meth:`AspectsRest.allows_connection_exception`) counts as a
+            missed poll and is repeated at the next interval; every other
+            exception propagates.  The default aspects accept only
+            failures before the poll request was delivered.
+
             :param aspects: Behaviour controls.  ``completion_interval``
                 is the poll interval; ``completion_timeout`` is the
-                wall-clock cap.
+                wall-clock cap; ``allowed_connection_exceptions`` and
+                ``connection_exception_filter`` decide which poll
+                failures are repeated.
 
             :returns: A :class:`TaskResult` describing the terminal
                 state.
@@ -299,6 +355,7 @@ class NsxRealizationHandle:
         started = clock()
         last_state: Optional[RealizationState] = None
         last_info: Optional[RealizationStateInfo] = None
+        poll_failure: Optional[BaseException] = None
 
         rtnval: Optional[TaskResult] = None
 
@@ -317,9 +374,28 @@ class NsxRealizationHandle:
                     ),
                 ]
                 err_msg = os.linesep.join(err_msg_lines)
-                raise NsxRealizationTimeoutError(err_msg, info=last_info)
+                raise NsxRealizationTimeoutError(
+                    err_msg, info=last_info
+                ) from poll_failure
 
-            info = self.status(aspects=aspects)
+            try:
+                info = self.status(aspects=aspects)
+            except Exception as exc:
+                # Only the connection failures the caller's aspects allow
+                # are treated as a missed poll; everything else bubbles.
+                if not aspects.allows_connection_exception(exc):
+                    raise
+                poll_failure = exc
+                logger.info(
+                    "nsx intent %s realization poll failed, polling "
+                    "again: %r",
+                    self._intent_path,
+                    exc,
+                )
+                sleeper(interval)
+                continue
+
+            poll_failure = None
             last_info = info
 
             observed_state = self._last_observed_state
@@ -403,13 +479,17 @@ class NsxRealizationHandle:
 
         client = self._client
         status_url = client.build_url(leaf=self.REALIZATION_LEAF)
-        session = client.ensure_session(aspects=aspects)
-        resp = session.get(
-            status_url,
+        exp_status = (HTTPStatus.OK,)
+        resp = send_session_request(
+            client=client,
+            method="GET",
+            url=status_url,
+            exp_status=exp_status,
+            aspects=aspects,
             params={"intent_path": self._intent_path},
             timeout=aspects.completion_timeout,
         )
-        if resp.status_code != HTTPStatus.OK:
+        if resp.status_code not in exp_status:
             raise_for_http_status(
                 resp.status_code, resp.content, status_url,
                 context="NsxRealizationHandle._fetch_status")

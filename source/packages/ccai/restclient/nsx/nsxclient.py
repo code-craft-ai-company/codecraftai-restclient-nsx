@@ -16,6 +16,7 @@ __credits__ = []
 import os
 import threading
 
+from http import HTTPStatus
 from typing import Any, Dict, Optional
 
 from requests import Session
@@ -81,11 +82,17 @@ class NsxClient(RestClientBase):
 
     AUTH_LEAF = AUTH_LEAF
 
-    # NSX-T Manager appliances commonly present self-signed certs in lab
-    # environments.  The caller can override per-instance.
-    VERIFY_CERTIFICATE = False
+    # TLS certificates are verified by default.  NSX-T Manager appliances
+    # in lab environments commonly present self-signed certificates; pass
+    # ``verify_certificate=False`` to opt out per instance.
+    VERIFY_CERTIFICATE = True
 
     # Re-authenticate transparently when the session token is rejected.
+    # NSX answers an expired or invalid session with 403 as well as 401, so
+    # both statuses are listed here explicitly rather than inherited (the
+    # restclient-base default is 401 only); the decision comes from
+    # ``aspects.reauthenticate``.
+    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
     AUTHENTICATION_FAILURES = (HttpForbiddenError, HttpUnAuthorizedError)
 
     def __init__(
@@ -108,7 +115,9 @@ class NsxClient(RestClientBase):
             :param port: Optional non-default port.
             :param scheme: URL scheme, default ``https``.
             :param headers: Optional default headers.
-            :param verify_certificate: Override TLS verification.
+            :param verify_certificate: Override TLS verification
+                (verified by default; ``False`` for self-signed lab
+                managers).
             :param aspects: Default :class:`AspectsNsx` instance.
 
             :returns: ``None``
@@ -199,6 +208,7 @@ class NsxClient(RestClientBase):
                 base_url=self._host_url,
                 credential=self._credential,
                 verify_certificate=self._verify_certificate,
+                aspects=self._aspects,
             )
             apply_session_token(session=session, token=token)
 
@@ -222,6 +232,19 @@ class NsxClient(RestClientBase):
             self.authenticate()
         rtnval = self._session
         return rtnval
+
+    def discard_session(self) -> None:
+        """
+            Drops the current session and token so the next call mints a
+            new one.  Used when the manager rejects the session (expired
+            or revoked token).
+
+            :returns: ``None``
+        """
+        with self._auth_lock:
+            self._session = None
+            self._auth_token = None
+        return None
 
     @property
     def auth_token(self) -> Optional[str]:
